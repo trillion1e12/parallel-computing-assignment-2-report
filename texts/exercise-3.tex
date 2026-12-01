@@ -1,2 +1,218 @@
 \section{Bài tập 3: The A* Algorithm in the Parallel World}
-Trí làm nhé
+
+Bài tập 3 ghép hai thành phần đã hiện thực ở hai bài tập trước:
+(i) mô hình đồ thị và thuật toán A* tuần tự ở Bài tập 1, và
+(ii) các biến thể set có thứ tự cùng cơ chế khóa/backoff ở Bài tập 2.
+Chương trình kết quả nằm trong thư mục \texttt{parallel-a-star}.
+Bốn mục con dưới đây mô tả cách ghép, tính đúng đắn, phương pháp kiểm thử,
+và kết quả nghiên cứu hiệu năng trên ba cấu hình máy tính/thư viện nền tảng
+đã lưu trong ba file \texttt{results\_1.csv}, \texttt{results\_2.csv},
+\texttt{results\_3.csv}.
+
+\subsection{Phương pháp tích hợp từ bài tập 1 và bài tập 2}
+
+Mô hình đồ thị được tái sử dụng từ Bài tập 1: đỉnh có tọa độ địa lý,
+đồ thị có trọng số cạnh không âm, và heuristic Haversine được dùng để
+ước lượng khoảng cách địa lý từ một đỉnh tới đích.
+A* tuần tự giữ hai ánh xạ \(\texttt{g}[v]\) là chi phí thực đã biết tốt nhất
+đến \(v\) và \(\texttt{parent}[v]\), đồng thời sử dụng hàng ưu tiên
+\(f(v)=g(v)+h(v)\). Tham số heuristic là hàm được truyền vào thuật toán,
+nên cùng lõi có thể xử lý heuristic bằng 0 (Dijkstra), heuristic nhất quán
+và trường hợp heuristic sai hoặc không nhất quán.
+
+Từ Bài tập 2, cấu trúc danh sách được mở rộng thành một lớp hàng ưu tiên
+có giao diện \(\texttt{add}\), \(\texttt{pop\_min}\) và \(\texttt{peek\_min}\).
+Trọng công của bài tập 3 không phụ thuộc một kiểu khóa cụ thể:
+toàn bộ chiến lược coarse-grained, fine-grained, optimistic và lazy đều
+được đưa vào thông qua tham số \(\texttt{queue\_variant}\). Mỗi biến thể
+được kết hợp thêm \texttt{std::mutex}, \texttt{std::shared\_mutex},
+\texttt{TTASLock} hoặc \texttt{TTASBackoffLock}; optimistic và lazy cũng
+có thể bật exponential backoff cho validate/retry.
+Do đó source code hiện thực thừa hưởng cả các lock và cơ chế tránh tranh chấp
+đã viết ở hai bài tập trước thay vì dựng một hàng đợi mới hoàn toàn độc lập.
+
+Không thể ghép trực tiếp A* tuần tự với sorted set nếu vẫn coi mỗi đỉnh
+chỉ là một khóa duy nhất. Khi hai luồng phát hiện cùng đỉnh với hai giá trị
+\(g\) khác nhau, set phải lưu đúng số lần cập nhật để luồng cũ không làm
+mất luồng mới. Hệ thống entry được hiện thực dưới dạng
+\[
+    \texttt{OpenKey}=(f,\texttt{ticket}),
+    \qquad
+    \texttt{OpenEntry}=(\texttt{node},g),
+\]
+trong đó \(\texttt{ticket}\) tăng nguyên tử theo thứ tự chèn.
+\(\texttt{OpenKeyLess}\) so \texttt{f} trước rồi so \texttt{ticket}.
+Khoá ghép này khắc phục trùng \texttt{node}: cùng một đỉnh có thể tồn tại
+dưới nhiều phiên \((f,g)\) trong open set. Chỉ phiên có \(g\) bằng giá trị
+\texttt{g\_score} toàn cục của đỉnh mới được expansion; mọi phiên cũ sẽ
+được đánh dấu \emph{stale} và bỏ qua.
+
+Mỗi worker thực hiện vòng lặp sau:
+\begin{enumerate}
+    \item Đọc \((key,entry)\) bằng \(\texttt{pop\_min}\).
+          \(\texttt{pop\_min}\) đồng thời loại entry cũ khỏi open set.
+    \item Kiểm tra \(\texttt{entry.g} \leq g[\texttt{entry.node}]\);
+          nếu khác, entry này đã stale.
+    \item Mở rộng đỉnh và duyệt các cạnh không âm.
+    \item Với cạnh \(u\rightarrow v\), nếu
+          \(g_{\text{candidate}}<g[v]-10^{-12}\), cập nhật atomically
+          \(\texttt{g}[v]\), \(\texttt{parent}[v]\) và chèn entry mới
+          \((g_{\text{candidate}}+h(v),ticket)\).
+    \item Khi một luồng tìm tới đích, nó lưu giá trị \texttt{best\_goal}.
+\end{enumerate}
+Hai mutex phục vụ hai nhóm dữ liệu khác nhau: \texttt{score\_mutex}
+bảo vệ \texttt{g\_score}/\texttt{parent}, còn \texttt{lifecycle\_mutex}
+bảo vệ bộ đếm work đang tồn tại, điều kiện chờ và tập priority đang in-flight.
+Chia tách này tránh việc dùng một lock duy nhất bao trùm toàn bộ thuật toán.
+
+Với heuristic không âm nhất quán, worker theo dõi đồng thời phần tử nhỏ nhất
+trong open set và phần tử đang expansion. Nếu cận dưới toàn cục này lớn hơn
+\texttt{best\_goal}, mọi đỉnh còn lại không thể cải thiện đích và thuật toán
+có thể kết thúc sớm. Vì \texttt{peeking} không gỡ phần tử, open set phải
+hỗ trợ riêng \(\texttt{peek\_min}\); đây là thay đổi quan trọng so với
+danh sách set ban đầu. Khi heuristic không nhất quán hoặc chưa chắc nhất quán,
+chương trình bỏ điều kiện early-exit và drain toàn bộ work reachable.
+Chế độ này vẫn trả đúng chi phí ngắn nhất miễn là trọng số cạnh không âm.
+
+\subsection{Adapting và tính đúng đắn của thuật toán song song}
+
+Tính song song tạo ra ba tình huống cần bổ sung so với A* tuần tự:
+\begin{itemize}
+    \item Một đỉnh có thể bị nhiều luồng phát hiện cùng lúc.
+          Atomic compare-update trên \texttt{g\_score} và entry có ticket
+          bảo đảm chỉ các cải tiến thực sự được phát hiện.
+    \item Một entry có thể đã bị lấy ra bởi luồng này nhưng dữ liệu
+          \texttt{g\_score} đã được cải thiện bởi luồng khác.
+          Cờ stale chặn expansion dư thừa.
+    \item Tham số \texttt{thread\_count} có thể lớn hơn đồ thị.
+          Số worker thực tế là
+          \(\min(T,\max(1,V))\), nên không sinh luồng thừa và không gây đếm
+          work sai.
+\end{itemize}
+
+Early-exit được bật chỉ sau bước tiền kiểm tra toàn bộ heuristic:
+\begin{enumerate}
+    \item heuristic không được âm;
+    \item heuristic của đích bằng 0;
+    \item với mọi cung \(u\rightarrow v\),
+          \(h(u)\leq w(u,v)+h(v)\).
+\end{enumerate}
+Nếu một điều kiện sai, nghiệm được bảo đảm bằng drain thay vì dựa vào
+\emph{lower bound} chưa an toàn.
+Sau khi mở rộng song song, đường đi được dựng ngược từ đích theo
+\texttt{parent}; đây không phải dãy đỉnh do worker ghi đè ngẫu nhiên,
+vì \texttt{parent[v]} chỉ được ghi cùng một cải tiến làm thay đổi
+\texttt{g\_score[v]}.
+
+\subsection{Kiểm thử tính đúng đắn và phương pháp đo hiệu năng}
+
+Bộ kiểm thử \texttt{test\_parallel\_astar.cpp} chạy differential testing
+đối với Dijkstra tuần tự cho mọi biến thể open set tại 1, 2 và 4 worker.
+Mỗi trường hợp kiểm tra:
+(i) \texttt{found} có khớp, (ii) tổng chi phí khớp trong sai số \(10^{-8}\),
+(iii) \texttt{path} bắt đầu bằng source, kết thúc bằng target và mọi cạnh tồn tại,
+và (iv) cost của đường đi khớp \texttt{total\_cost}. Ba bộ kiểm thử bổ sung gồm:
+trường hợp đích bằng source, target không hợp lệ/không đạt được,
+và heuristic cố ý đánh lừa để xác nhận chế độ drain vẫn cho shortest path.
+Kiểm thử zero-heuristic và heuristic nhất quán cũng xác nhận điều kiện
+early-exit không trả về khi vẫn còn đỉnh có lower bound nhỏ hơn goal cost.
+Toàn bộ 11 cấu hình open set và 3 cỡ luồng đều dùng cùng oracle Dijkstra.
+
+Benchmark \texttt{bench\_parallel\_astar.cpp} đo đồng thời ba mức chất lượng:
+đạt đích hay không, \texttt{cost\_ratio} so với Dijkstra và tính hợp lệ của đường đi.
+Đồng thời ghi \texttt{nodes\_expanded} và \texttt{heap\_pushes}.
+Mỗi cấu hình chạy 7 lần trên hai file CSV số liệu đầu (hoặc 5 lần trong
+\texttt{parallel-a-star/results/bench\_linux\_wsl2.csv}), lấy median và minimum.
+Các cấu hình worker là \(1,2,4,8,16\); baseline tuần tự gồm A* và Dijkstra.
+Báo cáo đánh giá cả ba \texttt{results\_1.csv} đến
+\texttt{results\_3.csv} như ba máy/nền tảng tách biệt, theo đúng nhãn
+``Computer 1/2/3'' trong biểu đồ tổng hợp.
+
+\subsection{Kết quả và đánh giá hiệu năng}
+
+Trên đồ thị mẫu 625 đỉnh và 3.552 cung có hướng, đích từ node 0 đến node 10:
+\begin{itemize}
+    \item Sequential A* chỉ expansion 35 đỉnh, trong khi Dijkstra expansion
+          156 đỉnh; điều này minh họa lợi ích heuristic Haversine nhất quán.
+    \item \texttt{cost\_ratio}=1.000000 và \texttt{path\_valid=true} trên
+          mọi row của cả ba file; vì vậy mọi biến thể đều giữ chất lượng nghiệm
+          trên trường hợp benchmark.
+    \item Thời gian trung vị của Sequential A* nằm trong khoảng
+          \(0.00308\)--\(0.00459\) ms ở ba file.
+          Median Dijkstra nằm xấp xỉ \(0.00374\)--\(0.00529\) ms.
+\end{itemize}
+
+Bảng \ref{tab:parallel-astar-comparison} tổng hợp mức tốt nhất theo số worker
+trong từng sweep. Biến thể được gọi tên kèm lock/backoff tương ứng.
+Median 1-worker là độ trễ một worker, không phải thời gian chuẩn song song.
+
+\begin{table}[H]
+\centering
+\caption{So sánh median tốt nhất theo số worker của ba sweep A* song song}
+\label{tab:parallel-astar-comparison}
+\footnotesize
+\begin{tabular}{|c|c|c|c|c|c|c|}
+\hline
+\multirow{2}{*}{Sweep}
+ & \multicolumn{5}{c|}{Median tốt nhất theo số worker (ms)}
+ & \multirow{2}{*}{A* tuần tự (ms)} \\
+\cline{2-6}
+ & 1 & 2 & 4 & 8 & 16 & \\
+\hline
+results 1
+ & 0.081962 & 0.092473 & 0.142362 & 0.266707 & 0.516281
+ & 0.003080 \\
+results 2
+ & 0.085146 & 0.097053 & 0.140976 & 0.266557 & 0.524421
+ & 0.004591 \\
+results 3
+ & 0.049041 & 0.075333 & 0.082583 & 0.105917 & 0.181208
+ & 0.003292 \\
+\hline
+\end{tabular}
+\end{table}
+
+Lưu ý thời gian trong bảng là \emph{median tốt nhất giữa các cấu hình open set},
+không đồng nhất theo một biến thể duy nhất:
+từ \texttt{results\_1.csv}, min lần lượt thuộc \texttt{coarse/ttas},
+\texttt{lazy/mutex}, \texttt{fine/ttas}, \texttt{fine/mutex} và
+\texttt{coarse/mutex}; các cột của hai sweep còn lại cũng thay đổi chủ yếu
+giữa \texttt{fine/ttas}, \texttt{lazy/ttas\_backoff} và các cấu hình coarse/lazy.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{parallel-slop/results_comparison.png}
+\caption{Median runtime của tất cả biến thể Parallel A* trên ba máy/nền tảng
+đã thử nghiệm. Đường ngang biểu thị baseline tuần tự A* và Dijkstra.
+Thang thời gian là logarithmic.}
+\label{fig:parallel-astar-comparison}
+\end{figure}
+
+Hình \ref{fig:parallel-astar-comparison} cho thấy không có cấu hình nào vượt
+baseline trong đồ thị nhỏ này. Nguyên nhân trực tiếp là số đỉnh expansion
+(khoảng 35) không lớn hơn chi phí khởi tạo luồng, đồng bộ lifecycle,
+mutex và truy cập sorted set. Khi số worker tăng, median của hầu hết biến thể
+đều tăng do tranh chấp open set và cỡ work ngày càng nhỏ.
+Sơ đồ này gần giống một \emph{strong-scaling failure} có tính ứng dụng:
+parallelism không chuyển thành speedup khi workload trung tâm quá nhỏ.
+Song song vẫn có giá trị kiến trúc khi tăng kích thước đồ thị hoặc thực hiện
+nhiều truy vấn, nhưng kết quả không chứng minh được speedup trên mẫu 625 đỉnh.
+
+Ba sweep cho thấy thứ tự đúng đắn và hiệu năng tương đối có thể phụ thuộc nền tảng:
+\texttt{results\_3.csv} ít chậm nhất ở 16 worker (0.181 ms ở cấu hình tốt nhất),
+trong khi hai sweep còn lại là khoảng 0.516--0.524 ms. Tuy median tốt nhất ở
+1--4 worker không khác nhau quá mạnh, khi worker tăng 16 lần, latency tăng
+khoảng 2.2--6.3 lần so với 1 worker ở mỗi sweep. Điều này không được kết luận
+như trend vĩnh viễn: đồ thị benchmark quá nhỏ và các lần chạy chưa đủ lớn để
+cô lập tác động CPU cache, NUMA, lập lịch và overhead runtime.
+
+Cuối cùng, kết quả set đã được hiện thực ở Bài tập 2 cho thấy Lazy thường
+tốt trong workload đọc lớn và hold model, còn coarse/fine đóng vai trò đường
+cơ sở. Trong Parallel A*, open set được lấy/gỡ liên tục nên \texttt{pop\_min}
+và \texttt{peek\_min} trở thành điểm nghẽn. Lazy/backoff có thể giảm tranh chấp
+trong một số cấu hình, nhưng không loại bỏ nguyên nhân cốt lõi: chỉ 35 đỉnh
+được expansion và toàn bộ overhead đồng bộ không thể phân chia đủ tốt.
+Lời khuyên triển khai thực tế là dùng phiên bản tuần tự cho đồ thị nhỏ,
+dùng parallel version cho đồ thị lớn hoặc nhiều truy vấn, và chọn lại biến thể
+open-set bằng benchmark trên nền tảng đích thay vì giả định một lock duy nhất
+luôn nhanh nhất.
