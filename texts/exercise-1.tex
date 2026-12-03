@@ -7,7 +7,7 @@ Phần này trình bày thiết lập thuật toán, phương pháp kiểm chứ
 \subsection{Mô hình hóa dữ liệu và Thiết lập thuật toán}
 \label{subsec:algorithm-setup}
 
-\paragraph{Tiền xử lý và biểu diễn đồ thị.}
+\subsubsection{Tiền xử lý và biểu diễn đồ thị.}
 Mạng lưới đường bộ từ OpenStreetMap được biểu diễn thành đa đồ thị có hướng có trọng số $G = (V, E, w)$ bằng danh sách kề liên tục trên mảng phẳng (\texttt{std::vector}). Các định danh nút OSM 64-bit được ánh xạ về chỉ số liên tục $0, 1, \dots, |V|-1$, loại bỏ cạnh khuyên ($u = v$), và chuẩn hóa trọng số mỗi cạnh nhằm đảm bảo tính chấp nhận được của hàm heuristic trước sai số làm tròn tọa độ:
 \begin{equation}
     w(u, v) = \max\Big(\text{length}_{\text{OSM}}(u, v),\; d_{\text{Haversine}}(u, v)\Big).
@@ -15,7 +15,7 @@ Mạng lưới đường bộ từ OpenStreetMap được biểu diễn thành �
 \end{equation}
 Các truy vấn theo tọa độ GPS $(\phi, \lambda)$ được ánh xạ về đỉnh gần nhất trên đồ thị theo khoảng cách Haversine.
 
-\paragraph{Hàm đánh giá và cấu hình Heuristic.}
+\subsubsection{Hàm đánh giá và cấu hình Heuristic.}
 Mỗi đỉnh $v \in V$ được đánh giá theo $f(v) = g(v) + h(v, t)$, với $g(v)$ là chi phí từ đỉnh nguồn $s$ và $h(v, t)$ là ước lượng khoảng cách tới đích $t$:
 \begin{enumerate}
     \item \textbf{Haversine Heuristic (A* chuẩn):} tính khoảng cách cung tròn lớn trên bề mặt Trái Đất ($R = 6\,371\,000\text{ m}$) giữa $(\phi_1, \lambda_1)$ và $(\phi_2, \lambda_2)$ (radian):
@@ -28,14 +28,14 @@ Mỗi đỉnh $v \in V$ được đánh giá theo $f(v) = g(v) + h(v, t)$, với
     \item \textbf{Zero Heuristic (Dijkstra Baseline):} đặt $h(v, t) = 0$ với mọi $v \in V$ để làm chuẩn đối chiếu.
 \end{enumerate}
 
-\paragraph{Quản lý tập mở và độ phức tạp.}
+\subsubsection{Quản lý tập mở và độ phức tạp.}
 Tập mở dùng hàng đợi ưu tiên nhị phân cực tiểu (\texttt{std::priority\_queue}) sắp xếp theo khóa $f$ kết hợp kỹ thuật \textbf{xóa trễ (lazy deletion)} với ngưỡng $\varepsilon = 10^{-12}$: khi tìm được đường đi tốt hơn đến $v$ ($g_{\text{new}} < g[v] - \varepsilon$), bản ghi $(f, g_{\text{new}}, v)$ mới được đẩy vào heap; khi rút $(f, g_u, u)$, hệ thống bỏ qua nếu $u$ đã đóng hoặc $g_u > g[u] + \varepsilon$. Độ phức tạp lý thuyết đạt $O\big((|V| + |E|)\log |V|\big)$ thời gian và $O(|V| + |E|)$ không gian.
 
 % -----------------------------------------------------------------------------
 \subsection{Kiểm chứng tính đúng đắn và Cấu hình thực nghiệm}
 \label{subsec:verification-and-setup}
 
-\paragraph{Kiểm chứng tính đúng đắn.}
+\subsubsection{Kiểm chứng tính đúng đắn.}
 Cài đặt được kiểm chứng tự động qua: (i) đồ thị mẫu lý thuyết ($8$ đỉnh, $12$ cạnh, $h = 0$, chi phí tối ưu $238.0$); (ii) các trường hợp biên ($s = t$, đa cạnh song song, đích không liên thông); và (iii) kiểm thử đối chứng (\emph{Differential Testing}) giữa A* và Dijkstra trên các cặp $(s, t)$ ngẫu nhiên (\texttt{seed = 12345}) trên đồ thị tổng hợp \texttt{Synthetic-200-Geo} và bản đồ thực tế \texttt{hcm\_d10}, đối chiếu tính liên thông, sai số chi phí $\le 10^{-5}\text{ m}$ và tính hợp lệ của tuyến đường (Bảng~\ref{tab:correctness-verification}).
 
 \begin{table}[htbp]
@@ -45,18 +45,18 @@ Cài đặt được kiểm chứng tự động qua: (i) đồ thị mẫu lý 
 \caption{Kết quả kiểm chứng tính đúng đắn của Sequential A*.}
 \label{tab:correctness-verification}
 \begin{tabular}{@{}lcccc@{}}
-\toprule
+% \toprule
 \textbf{Kịch bản kiểm thử} & \textbf{$(|V|, |E|)$} & \textbf{Số cặp $(s,t)$} & \textbf{\texttt{expanded} (A* / Dijk)} & \textbf{Kết quả} \\
-\midrule
+% \midrule
 Đồ thị mẫu lý thuyết & $(8,\, 12)$ & $1$ & --- & \textbf{PASS} \\
 Trường hợp biên & $(3,\, 3)$ & $3$ & --- & \textbf{PASS} \\
 \texttt{Synthetic-200-Geo} & $(200,\, 1\,000)$ & $50$ ($49$ thông) & $1\,899 \,/\, 4\,179$ & \textbf{PASS} \\
 \texttt{CSV-Graph (hcm\_d10)} & $(4\,272,\, 11\,164)$ & $30$ ($29$ thông) & $14\,738 \,/\, 56\,696$ & \textbf{PASS} \\
-\bottomrule
+% \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{Chỉ số đánh giá và môi trường đo.}
+\subsubsection{Chỉ số đánh giá và môi trường đo.}
 Mỗi truy vấn đo 4 chỉ số lõi: thời gian thực thi thuật toán $T$ (ms, dùng \texttt{std::chrono::steady\_clock}, trung bình qua $100$ lần chạy sau $10$ lần warm-up), số đỉnh mở rộng (\texttt{nodes\_expanded}), số lần đẩy vào heap (\texttt{heap\_pushes}) và tổng chi phí đường đi (m). Hiệu quả tương đối tính qua:
 \begin{equation}
     \text{Reduction} = \left(1 - \frac{\texttt{expanded}_{\text{A*}}}{\texttt{expanded}_{\text{Dijkstra}}}\right) \times 100\%, \qquad
@@ -78,15 +78,15 @@ Bộ dữ liệu \texttt{hcm\_d10} trích xuất từ OpenStreetMap đại diệ
 \caption{Kết quả thực nghiệm trên bản đồ Quận 10 (\texttt{hcm\_d10}, $|V|=4\,272, |E|=11\,164$).}
 \label{tab:benchmark-d10}
 \begin{tabular}{@{}p{2.6cm}lrrrrrr@{}}
-\toprule
+% \toprule
 \textbf{Chế độ truy vấn} & \textbf{Thuật toán} & \textbf{Chi phí (m)} & \textbf{Nút} & \textbf{\texttt{expanded}} & \textbf{\texttt{pushes}} & \textbf{$T$ (ms)} & \textbf{Speedup / Giảm} \\
-\midrule
+% \midrule
 \multirow{2}{2.6cm}{Cặp đại diện\\ $(2\,151 \to 3\,336)$} & Dijkstra & $3\,371.25$ & $61$ & $4\,194$ & $4\,714$ & $0.253$ & $1.00\times$ / --- \\
  & Seq. A* & $3\,371.25$ & $61$ & $1\,258$ & $1\,561$ & $0.178$ & $1.42\times$ / $70.0\%$ \\
-\midrule
+% \midrule
 \multirow{2}{2.6cm}{TB $29$ cặp\\ ngẫu nhiên} & Dijkstra & --- & --- & $1\,955.0$ & $2\,273.1$ & $0.117$ & $1.00\times$ / --- \\
  & Seq. A* & --- & --- & $508.2$ & $663.6$ & $0.069$ & $1.70\times$ / $74.0\%$ \\
-\bottomrule
+% \bottomrule
 \end{tabular}
 \end{table}
 
