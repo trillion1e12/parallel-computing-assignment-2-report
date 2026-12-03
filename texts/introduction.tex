@@ -10,13 +10,13 @@
 
 % \begin{lstlisting}[language=Python, caption=Python example]
 % import numpy as np
-    
+
 % def incmatrix(genl1,genl2):
 %     m = len(genl1)
 %     n = len(genl2)
 %     M = None #to become the incidence matrix
 %     VT = np.zeros((n*m,1), int)  #dummy variable
-    
+
 %     #compute the bitwise xor matrix
 %     M1 = bitxormatrix(genl1)
 %     M2 = np.triu(bitxormatrix(genl2),1) 
@@ -29,13 +29,17 @@
 %                 VT[(i)*n + c[k]] = 1;
 %                 VT[(j)*n + r[k]] = 1;
 %                 VT[(j)*n + c[k]] = 1;
-                
+
 %                 if M is None:
 %                     M = np.copy(VT)
 %                 else:
 %                     M = np.concatenate((M, VT), 1)
-                
+
 %                 VT = np.zeros((n*m,1), int)
-    
+
 %     return M
 % \end{lstlisting}
+
+Bài toán tìm đường đi ngắn nhất trên đồ thị lớn là một trong những bài toán nền tảng của khoa học máy tính, xuất hiện trực tiếp trong các hệ thống định tuyến giao thông, bản đồ số và lập kế hoạch đường đi. So với giải thuật Dijkstra truyền thống vốn duyệt đẳng hướng theo chi phí thực tế, thuật toán $A^{*}$ cải thiện đáng kể hiệu năng bằng cách kết hợp hàm đánh giá \textit{heuristic} để định hướng không gian tìm kiếm về phía đỉnh đích. Tuy nhiên, trong mô hình thực thi tuần tự, $A^{*}$ chỉ mở rộng từng đỉnh một thông qua một hàng đợi ưu tiên (\textit{open set}) duy nhất, chưa khai thác được năng lực tính toán đồng thời của các bộ vi xử lý đa nhân bộ nhớ chia sẻ (\textit{shared-memory}) hiện đại.
+
+Khi song song hóa thuật toán $A^{*}$ trên kiến trúc \textit{shared-memory}, nút thắt hiệu năng không còn nằm ở phép tính khoảng cách đơn lẻ mà dịch chuyển sang cấu trúc dữ liệu dùng chung quản lý tập mở. Tại đây, nhiều luồng xử lý (\textit{worker}) đồng thời thực hiện các thao tác chèn phần tử mới (\texttt{add}), trích xuất đỉnh có chi phí nhỏ nhất (\texttt{pop\_min}) và truy vấn cận dưới (\texttt{peek\_min}). Bài toán đặt ra là làm thế nào để thiết kế một cấu trúc dữ liệu tập hợp có thứ tự đồng thời (\textit{Concurrent Sorted Set}) vừa bảo đảm tính đúng đắn nghiêm ngặt (\textit{linearizability}, không xảy ra \textit{deadlock} hay lỗi truy cập vùng nhớ đã giải phóng trong ngôn ngữ C++), vừa hạn chế tranh chấp khóa (\textit{lock contention}) trên nhiều môi trường phần cứng và hệ điều hành khác nhau.
