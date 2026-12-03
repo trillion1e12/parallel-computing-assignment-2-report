@@ -1,2 +1,347 @@
 \section{Bài tập 2: The Concurrent Set Data Structure}
-Tín làm nhé
+\label{sec:concurrent-set}
+
+Phần này hiện thực một tập hợp (set) đồng thời dưới dạng danh sách liên kết có thứ tự, kiểm thử tính đúng đắn và so sánh hiệu năng của các chiến lược đồng bộ. Đề bài yêu cầu ít nhất hai biến thể; nhóm hiện thực cả bốn (coarse-grained, fine-grained, optimistic, lazy), trong đó \textbf{Fine-grained} và \textbf{Lazy} được phân tích kỹ nhất, còn Coarse và Optimistic là mốc so sánh. Mã nguồn C++17 nằm trong thư mục \texttt{Assignment-2-Concurrent-Set}. Để tránh nhầm lẫn, trong phần này \emph{khóa} luôn chỉ giá trị key của phần tử, còn cơ chế loại trừ tương hỗ được gọi là \emph{lock}.
+
+% -----------------------------------------------------------------------------
+\subsection{Thiết kế và hiện thực}
+\label{subsec:set-design}
+
+\subsubsection{Giao diện và cách biểu diễn}
+Bốn biến thể cùng hiện thực một giao diện, nên có thể thay thế cho nhau trong bộ kiểm thử, trong benchmark và trong Parallel A* ở Bài tập 3:
+
+\begin{lstlisting}[language=C++, caption={Giao diện chung của các biến thể (rút gọn từ \texttt{concurrent\_set.hpp}).}, label={lst:set-interface}]
+template <typename Key, typename Value, typename Compare>
+class IConcurrentSortedSet {
+    virtual bool add(const Key&, const Value&) = 0;  // true iff absent
+    virtual bool remove(const Key&) = 0;             // true iff present
+    virtual bool contains(const Key&) const = 0;
+    virtual bool pop_min(Key&, Value&) = 0;          // remove smallest
+    virtual bool peek_min(Key&, Value&) const = 0;   // read smallest
+    virtual bool empty() const = 0;
+};
+\end{lstlisting}
+
+Ba phép toán đầu là giao diện set chuẩn. Hai phép toán \texttt{pop\_min} và \texttt{peek\_min} biến danh sách có thứ tự thành hàng đợi ưu tiên cho Bài tập 3.
+
+Danh sách có hai node lính canh \texttt{head} và \texttt{tail}. Chúng được nhận diện bằng \emph{địa chỉ} chứ không bằng giá trị $\pm\infty$, nên kiểu khóa không cần có giá trị cực trị; nhờ vậy khóa ghép \texttt{(f, ticket)} của Parallel A* dùng được trực tiếp. Bất biến biểu diễn gồm: lính canh không bao giờ bị xóa, và khóa của các node đi tới được từ \texttt{head} tăng nghiêm ngặt (suy ra không trùng). Một khóa thuộc tập hợp khi và chỉ khi có node mang khóa đó đi tới được từ \texttt{head}; riêng Lazy còn đòi hỏi node chưa bị đánh dấu xóa.
+
+\subsubsection{Bốn chiến lược đồng bộ}
+Các thuật toán theo bài giảng và chương 9 của Herlihy và Shavit~\cite{herlihy2008art}; Lazy xuất phát từ Heller và cộng sự~\cite{heller2005lazy}. Bảng~\ref{tab:set-variants} tóm tắt khác biệt. Ký hiệu \texttt{pred} và \texttt{curr} là hai node kề nhau bao quanh vị trí cần thao tác.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\caption{So sánh bốn biến thể đã hiện thực.}
+\label{tab:set-variants}
+\begin{tabular}{|>{\raggedright\arraybackslash}p{1.9cm}|>{\raggedright\arraybackslash}p{2.4cm}|>{\raggedright\arraybackslash}p{2.6cm}|>{\raggedright\arraybackslash}p{2.8cm}|>{\raggedright\arraybackslash}p{2.8cm}|}
+\hline
+ & \textbf{Coarse} & \textbf{Fine-grained} & \textbf{Optimistic} & \textbf{Lazy} \\
+\hline
+Lock & một lock cho cả danh sách & một lock mỗi node & một lock mỗi node & một lock mỗi node và cờ \texttt{marked} \\
+\hline
+Duyệt & trong lock & hand-over-hand & không lock & không lock \\
+\hline
+Validate sau khi lấy lock & không cần & không cần & duyệt lại từ \texttt{head}, $O(n)$ & kiểm tra hai cờ và một con trỏ, $O(1)$ \\
+\hline
+\texttt{contains} & lấy lock & lấy lock từng node & lấy lock và validate & không lock, không thử lại \\
+\hline
+Tiến triển của \texttt{add}, \texttt{remove} & như lock & như lock & có thể phải thử lại mãi & có thể phải thử lại mãi \\
+\hline
+Giải phóng node & ngay lập tức & ngay lập tức & trì hoãn (EBR) & trì hoãn (EBR) \\
+\hline
+\end{tabular}
+\end{table}
+
+\paragraph*{Fine-grained.} Các phép toán set dùng chung thủ tục \texttt{find} (Listing~\ref{lst:hoh}). Một luồng chỉ lấy lock của node kế tiếp khi đang giữ lock của node hiện tại, nên node kế tiếp không thể bị xóa trong khoảng giữa hai bước. Con trỏ \texttt{next} chỉ được đọc và ghi khi đang giữ lock của chính node đó, vì vậy không cần là biến atomic. Không có deadlock vì mọi luồng đều lấy lock theo thứ tự từ \texttt{head} về \texttt{tail}. Điểm tuyến tính hóa là lúc \texttt{find} trả về với hai lock đang giữ.
+
+\begin{lstlisting}[language=C++, caption={Duyệt hand-over-hand trong \texttt{FineGrainedList}.}, label={lst:hoh}]
+void find(const Key& key, Node*& pred, Node*& curr) const {
+    pred = head_;
+    pred->lock.lock();
+    curr = pred->next;
+    curr->lock.lock();
+    while (curr != tail_ && comp_(curr->key, key)) {
+        pred->lock.unlock();
+        pred = curr;
+        curr = curr->next;
+        curr->lock.lock();
+    }
+}   // returns with pred and curr locked
+\end{lstlisting}
+
+\paragraph*{Optimistic.} Luồng duyệt danh sách không dùng lock, sau đó lấy lock của \texttt{pred} và \texttt{curr} rồi kiểm tra lại. Vì danh sách có thể đã đổi trong lúc duyệt, bước \texttt{validate} đi lại từ \texttt{head} để xác nhận \texttt{pred} còn đi tới được và \texttt{pred->next == curr}; nếu không thỏa, luồng nhả lock và thực hiện lại từ đầu. Đổi lại, \texttt{add}, \texttt{remove} và cả \texttt{contains} đều phải duyệt danh sách hai lần.
+
+\paragraph*{Lazy.} Mỗi node có thêm cờ \texttt{marked} để bước validate không phải duyệt lại danh sách. Phép xóa gồm hai bước trong cùng một vùng găng (Listing~\ref{lst:lazy}): đánh dấu node (xóa logic), rồi mới nối tắt qua nó (xóa vật lý). Thứ tự này giữ cho bất biến ``node chưa bị đánh dấu thì vẫn đi tới được từ \texttt{head}'' luôn đúng, nên chỉ cần đọc cờ là biết node còn thuộc tập hợp hay không. Nhờ đó \texttt{contains} chỉ duyệt và đọc cờ, không lấy lock và không thử lại.
+
+\begin{lstlisting}[language=C++, caption={Phần cốt lõi của \texttt{LazyList} (rút gọn).}, label={lst:lazy}]
+bool validate(const Node* pred, const Node* curr) const {
+    return !pred->marked.load(std::memory_order_acquire) &&
+           !curr->marked.load(std::memory_order_acquire) &&
+           pred->next.load(std::memory_order_acquire) == curr;
+}
+
+// remove(): pred and curr are locked and validated, key found
+curr->marked.store(true, std::memory_order_release);  // logical
+pred->next.store(curr->next.load(std::memory_order_relaxed),
+                 std::memory_order_release);          // physical
+EpochDomain::global().retire(curr);                   // free later
+
+bool contains(const Key& key) const {  // no locks, no retries
+    EpochGuard epoch;
+    Node* curr = head_->next.load(std::memory_order_acquire);
+    while (curr != tail_ && comp_(curr->key, key))
+        curr = curr->next.load(std::memory_order_acquire);
+    return matches(curr, key) &&
+           !curr->marked.load(std::memory_order_acquire);
+}
+\end{lstlisting}
+
+Với Lazy, điểm tuyến tính hóa của \texttt{add} thành công là lúc ghi \texttt{pred->next}, của \texttt{remove} thành công là lúc ghi \texttt{marked}. Với \texttt{contains} trả về \texttt{false}, điểm này phụ thuộc vào lịch sử thực thi chứ không gắn cố định với một dòng lệnh; vì vậy tính linearizable được kiểm tra thêm bằng công cụ thay vì chỉ dựa vào lập luận (mục~\ref{subsec:set-testing}).
+
+\paragraph*{\texttt{pop\_min} và \texttt{peek\_min}.} Coarse dùng lock của cả danh sách. Ba biến thể còn lại lấy lock của \texttt{head} rồi của node đầu tiên. Optimistic và Lazy không cần validate ở đây: \texttt{head} luôn thuộc danh sách, và khi đang giữ lock của \texttt{head} thì không luồng nào khác đổi được \texttt{head->next}. Hệ quả là mọi lời gọi \texttt{pop\_min} đều tuần tự hóa tại \texttt{head}; ảnh hưởng của điểm nghẽn này được phân tích ở mục~\ref{subsubsec:hold}.
+
+\subsubsection{Lock và exponential backoff}
+Lock là tham số template của danh sách. Nhóm dùng hai lock viết ở Assignment 1 là TTAS và TTAS có exponential backoff, cùng hai lock có sẵn của C++ là \texttt{std::mutex} và \texttt{std::shared\_mutex}. Lock cuối chỉ dùng cho Coarse, khi đó \texttt{contains} lấy lock ở chế độ chia sẻ. MCS của Assignment 1 không dùng được làm lock của node: bản cài đặt đó chỉ có một queue node \texttt{thread\_local} cho mỗi luồng, trong khi hand-over-hand cần giữ hai lock cùng lúc.
+
+Backoff xuất hiện ở hai nơi: bên trong TTAS sau khi \texttt{exchange} thất bại, và tùy chọn bên ngoài sau khi validate thất bại. Thời gian chờ lấy ngẫu nhiên trong $[0, L]$, sau đó $L$ được nhân đôi cho tới một ngưỡng trên. Các khoảng chờ không quá $50\,\mu$s được quay vòng với lệnh \texttt{pause} thay vì gọi \texttt{sleep\_for}, vì hàm này ngủ lâu hơn nhiều so với một khoảng backoff cỡ trăm nano giây.
+
+\subsubsection{Giải phóng bộ nhớ}
+\label{subsubsec:ebr}
+C++ không có bộ thu gom rác, do đó thời điểm giải phóng node đã gỡ phải được xác định riêng cho từng biến thể.
+
+Với Coarse và Fine-grained, \texttt{delete} ngay là an toàn. Ở Fine-grained, một luồng chỉ chạm tới \texttt{curr} khi đang giữ lock của \texttt{pred}; luồng xóa giữ cả hai lock, nên không luồng nào khác đang giữ hay đang đợi \texttt{curr}, và sau khi gỡ, không còn tham chiếu nào trong danh sách dẫn tới node này.
+
+Với Optimistic và Lazy, một luồng khác có thể vẫn đang truy cập node vừa bị gỡ vì việc duyệt không dùng lock. Nhóm hiện thực \emph{epoch-based reclamation} (EBR) theo ý tưởng của Fraser~\cite{fraser2004practical}:
+\begin{itemize}
+    \item Mỗi phép toán bắt đầu bằng việc công bố epoch toàn cục hiện tại vào ô riêng của luồng (\emph{ghim}) và kết thúc bằng việc xóa ô đó.
+    \item Node bị gỡ được gắn nhãn là epoch toàn cục đọc \emph{sau khi} gỡ, rồi đưa vào danh sách chờ của luồng.
+    \item Epoch toàn cục chỉ tăng từ $e$ lên $e+1$ khi mọi luồng đang ghim đều đã công bố $e$. Node mang nhãn $t$ được giải phóng khi epoch toàn cục đạt ít nhất $t+2$.
+\end{itemize}
+Một luồng đang ghim ở epoch $p$ khiến epoch toàn cục không vượt quá $p+1$, nên chỉ những node có nhãn $t \le p-1$ mới có thể bị giải phóng; các node này đã rời danh sách trước khi luồng đó bắt đầu duyệt. Cơ chế này cũng loại bỏ lỗi ABA trong phép so sánh \texttt{pred->next == curr}, vì địa chỉ của node không thể được cấp phát lại khi còn luồng đang so sánh với nó. So với \texttt{shared\_ptr}, EBR không phải cập nhật bộ đếm tham chiếu ở từng bước duyệt; đổi lại, một luồng bị treo khi đang ghim sẽ chặn việc thu hồi bộ nhớ của mọi luồng.
+
+% -----------------------------------------------------------------------------
+\subsection{Kiểm thử tính đúng đắn}
+\label{subsec:set-testing}
+
+\subsubsection{Phương pháp}
+Một set đồng thời đúng phải linearizable so với đặc tả tuần tự, không deadlock và không truy cập bộ nhớ đã giải phóng. Kiểm thử ngẫu nhiên không chứng minh được các tính chất này, nên nhóm dùng nhiều phép kiểm tra độc lập (Bảng~\ref{tab:set-tests}). Các phép kiểm tra trên danh sách (T1--T8) chạy với 9 cấu hình: Coarse (\texttt{mutex}, TTAS, \texttt{shared\_mutex}), Fine-grained (\texttt{mutex}, TTAS), Optimistic và Lazy (\texttt{mutex}, và TTAS có cả hai loại backoff). Một luồng giám sát báo lỗi nếu phép kiểm tra không kết thúc trong 300 giây, nhờ đó deadlock được ghi nhận như một lỗi thay vì làm treo bộ kiểm thử.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.15}
+\caption{Các phép kiểm tra và tiêu chí đạt.}
+\label{tab:set-tests}
+\begin{tabular}{|c|>{\raggedright\arraybackslash}p{5.5cm}|>{\raggedright\arraybackslash}p{6.9cm}|}
+\hline
+\textbf{ID} & \textbf{Kịch bản} & \textbf{Tiêu chí đạt} \\
+\hline
+T1 & 1 luồng, 20\,000 thao tác ngẫu nhiên & mọi giá trị trả về khớp \texttt{std::map} \\
+\hline
+T2 & Trường hợp biên: danh sách rỗng, khóa cực trị, thêm trùng, khóa ghép, \texttt{std::greater} & kết quả xác định trước \\
+\hline
+T3 & 8 luồng, mỗi luồng một nhóm khóa riêng & mỗi luồng dự đoán đúng \emph{từng} kết quả bằng \texttt{std::set} cục bộ \\
+\hline
+T4 & 16 luồng cùng thao tác trên 32 khóa & với mỗi khóa, hiện diện ban đầu cộng số lần thêm trừ số lần xóa thành công bằng 0 hoặc 1 và khớp trạng thái cuối \\
+\hline
+T5 & 8 luồng thêm 4\,000 khóa, rồi cùng \texttt{pop\_min} đến hết & mỗi khóa ra đúng một lần; dãy lấy ra của từng luồng tăng nghiêm ngặt \\
+\hline
+T6 & 4 luồng \texttt{add} song song với 4 luồng \texttt{pop\_min} & mỗi khóa được lấy ra đúng một lần \\
+\hline
+T7 & Nhiều lượt chạy ngắn, ghi lại thời điểm gọi và trả về & mọi lịch sử đều linearizable \\
+\hline
+T8 & 16 luồng cùng thao tác trên 2 khóa & kết thúc đúng hạn, mọi luồng đều tiến triển \\
+\hline
+T9 & Kiểm tra riêng EBR & giải phóng đủ; không giải phóng khi còn luồng đang ghim \\
+\hline
+T10 & Chạy lại bộ kiểm thử với ThreadSanitizer, AddressSanitizer và UBSan & không có báo cáo lỗi \\
+\hline
+T11 & Hai biến thể được cài lỗi có chủ đích & phải bị phát hiện; 9 cấu hình đúng không bị báo nhầm \\
+\hline
+\end{tabular}
+\end{table}
+
+T7 kiểm tra trực tiếp định nghĩa linearizability. Mỗi lượt có 4 luồng, mỗi luồng 6 thao tác (hoặc 8 luồng, mỗi luồng 4 thao tác) trên 3--4 khóa. Thời điểm gọi và trả về lấy từ một bộ đếm atomic chung, nên $\mathit{res}(a) < \mathit{inv}(b)$ nghĩa là $a$ thật sự kết thúc trước khi $b$ bắt đầu. Bộ kiểm tra tìm một thứ tự tuần tự hợp lệ bằng thuật toán của Wing và Gong~\cite{wing1993testing}, kèm kỹ thuật ghi nhớ các trạng thái đã thất bại của Lowe~\cite{lowe2017testing}. Đặc tả tuần tự bao gồm cả \texttt{pop\_min} và \texttt{empty}.
+
+\subsubsection{Kết quả}
+Bộ kiểm thử gồm 101 trường hợp. Bảng~\ref{tab:set-test-results} là kết quả trên phiên bản mã nguồn nộp kèm báo cáo. Riêng T7 kiểm tra $9 \times 2 \times 1\,500 = 27\,000$ lịch sử ở mỗi lần chạy đầy đủ. \texttt{peek\_min} được bổ sung sau cùng cho Bài tập 3 nên không nằm trong T1--T11; nó được kiểm tra gián tiếp qua bộ kiểm thử của Parallel A*.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\caption[Kết quả kiểm thử của concurrent set theo từng môi trường.]{Số trường hợp đạt trên tổng số, theo từng môi trường. Bản sanitizer chạy với khối lượng giảm còn $20\%$ (TSan) và $50\%$ (ASan) vì chương trình chậm đi nhiều lần.}
+\label{tab:set-test-results}
+\begin{tabular}{|l|c|c|c|c|}
+\hline
+\textbf{Môi trường} & \textbf{T1--T6, T8} & \textbf{T7} & \textbf{T9} & \textbf{T11} \\
+\hline
+Linux (WSL2), g++ 13.3, Release & 68/68 & 18/18 & 4/4 & 11/11 \\
+\hline
+Linux (WSL2), ThreadSanitizer & 68/68 & 18/18 & 4/4 & 11/11 \\
+\hline
+Linux (WSL2), AddressSanitizer + UBSan & 68/68 & 18/18 & 4/4 & 11/11 \\
+\hline
+Windows 11, MinGW-w64 g++ 13.1 & 68/68 & 18/18 & 4/4 & 11/11 \\
+\hline
+\end{tabular}
+\end{table}
+
+ThreadSanitizer không mô hình hóa \texttt{std::atomic\_thread\_fence}. Vì vậy kết quả của nó cho thấy không có data race xét theo các phép toán atomic và lock, nhưng không phải bằng chứng riêng cho các fence trong EBR; phần đó dựa vào lập luận ở mục~\ref{subsubsec:ebr} và vào AddressSanitizer.
+
+\subsubsection{Đánh giá độ nhạy của bộ kiểm thử}
+Kết quả đạt chỉ có ý nghĩa khi bộ kiểm thử có khả năng phát hiện lỗi đồng bộ. Khả năng này được đánh giá qua hai thí nghiệm.
+
+\textbf{Cài lỗi có chủ đích (T11).} Biến thể thứ nhất là Optimistic bỏ bước \texttt{validate}. Biến thể thứ hai chỉ lấy lock của \texttt{pred}, tương ứng với tình huống trong bài giảng khi hai phép xóa kề nhau làm một phần tử đã xóa xuất hiện trở lại. Cả hai đều bị phát hiện bởi phép kiểm tra bảo toàn của T4 lẫn bộ kiểm tra linearizability của T7, trong khi 9 cấu hình đúng không bị báo nhầm khi chạy cùng hai phép kiểm tra đó.
+
+\textbf{Loại bỏ EBR.} Khi biên dịch với tùy chọn giải phóng node ngay lập tức, AddressSanitizer báo \texttt{heap-use-after-free} ngay ở phép kiểm tra đa luồng đầu tiên của Optimistic: luồng đang duyệt đọc khóa của một node vừa bị luồng khác giải phóng. Các phép kiểm tra của Coarse và Fine-grained không phát sinh lỗi, phù hợp với lập luận ở mục~\ref{subsubsec:ebr}.
+
+\subsubsection{Hai lỗi phụ thuộc nền tảng}
+\label{subsubsec:platform-bugs}
+Việc kiểm thử trên Windows phát hiện hai lỗi không xuất hiện trên Linux:
+\begin{itemize}
+    \item \textbf{\texttt{std::shared\_mutex} của MinGW-w64.} Khi Coarse dùng \texttt{shared\_mutex}, T3 có lần bị treo và có lần trả kết quả sai. Để tách lỗi khỏi phần cài đặt danh sách, nhóm xây dựng chương trình tối giản \texttt{repro\_shared\_mutex.cpp}, trong đó 8 luồng cùng dùng \emph{lần đầu} một lock vừa tạo. Trên Windows chương trình này treo ở cả 3 lần chạy, nhưng không treo nếu một luồng đã lấy và nhả lock trước đó; trên Linux nó chạy bình thường trong cả hai trường hợp. Hiện tượng này phù hợp với giả thuyết thư viện khởi tạo lock ở lần dùng đầu tiên mà không đồng bộ đúng. Cách khắc phục: constructor của Coarse lấy và nhả lock một lần trước khi danh sách được chia sẻ.
+    \item \textbf{Destructor của biến \texttt{thread\_local}.} Phiên bản EBR đầu tiên dọn dẹp trong destructor của một đối tượng \texttt{thread\_local}, và bộ kiểm thử EBR bị crash ở 4 trong 6 lần chạy. Nguyên nhân khả dĩ là MinGW-w64 giả lập \texttt{thread\_local} và có thể thu hồi vùng nhớ đó trước khi destructor chạy. Sau khi chuyển dữ liệu sang heap và dọn dẹp qua destructor của \texttt{pthread\_key}, 15 lần chạy liên tiếp đều đạt.
+\end{itemize}
+
+% -----------------------------------------------------------------------------
+\subsection{Đánh giá hiệu năng}
+\label{subsec:set-perf}
+
+\subsubsection{Kịch bản và cách đo}
+Toàn bộ số liệu của phần này đo trên \textbf{một máy}, nền tảng 2 ở mục~\ref{shared-mem} (Intel Core i7-13620H: 6 P-core có Hyper-Threading và 4 E-core, tổng 16 luồng phần cứng), dưới hai môi trường phần mềm: Ubuntu 24.04 trong WSL2 (g++ 13.3, \texttt{-O3}) và Windows 11 (MinGW-w64 g++ 13.1, \texttt{-O2}). Hai kịch bản sử dụng là:
+\begin{itemize}
+    \item \textbf{Set:} mỗi luồng liên tục gọi \texttt{contains}, \texttt{add} và \texttt{remove} với khóa ngẫu nhiên phân bố đều, theo ba tỉ lệ phần trăm 90/5/5 (đọc nhiều), 50/25/25 (cân bằng) và 0/50/50 (chỉ ghi).
+    \item \textbf{Hold model}~\cite{jones1986empirical}: mỗi luồng lặp lại việc lấy khóa nhỏ nhất $k$ bằng \texttt{pop\_min} rồi thêm khóa $k+\delta$, với $\delta$ ngẫu nhiên dương. Nhóm chọn kịch bản này để mô phỏng open set của A*, nơi mỗi bước lấy đỉnh có $f$ nhỏ nhất rồi đẩy vào các đỉnh có $f$ không nhỏ hơn.
+\end{itemize}
+Khóa ban đầu thuộc $[0, 64)$ hoặc $[0, 1024)$ và danh sách được nạp sẵn một nửa, nên có khoảng 32 phần tử (tranh chấp cao) hoặc 512 phần tử (duyệt dài). Mỗi cấu hình chạy 400 ms, lặp 3 lần và lấy trung vị; thông lượng tính theo triệu lời gọi phương thức trên giây (Mops/s).
+
+\paragraph*{Độ tin cậy của số đo.} Trên Linux, tỉ số giữa lần nhanh nhất và chậm nhất trong 3 lần lặp có trung vị $1.03$. So sánh hai đợt đo cách nhau chưa tới một giờ trên 163 cấu hình, $80\%$ số cấu hình lệch từ $-11\%$ đến $+5\%$. Trên Windows khoảng này rộng hơn nhiều, từ $-19\%$ đến $+34\%$, và có cấu hình một luồng lệch gần gấp đôi giữa hai thời điểm đo. Vì vậy nhóm dùng số liệu Linux để so sánh định lượng, còn với Windows chỉ rút ra kết luận về các chênh lệch cỡ nhiều lần.
+
+\paragraph*{Sai lệch do tối ưu của trình biên dịch.} Lần đo đầu tiên cho kết quả Coarse một luồng đạt $19.0$ Mops/s với 512 phần tử, tức khoảng 53 ns mỗi thao tác. Giá trị này không hợp lý, vì một phép tìm phải đi qua trung bình 256 node và phép đo riêng cho thấy mỗi bước duyệt mất khoảng $1.75$ ns. Nguyên nhân: benchmark bỏ qua giá trị trả về của \texttt{contains}, còn phép duyệt của Coarse chỉ gồm các lệnh đọc thường, nên trình biên dịch loại bỏ toàn bộ vòng lặp duyệt. Các biến thể khác duyệt bằng atomic hoặc lock nên không bị ảnh hưởng. Sau khi mọi giá trị trả về được cộng dồn vào một biến có sử dụng, thông lượng đo được còn $2.18$ Mops/s. Nhóm đã đo lại toàn bộ các biến thể ở hai tỉ lệ có \texttt{contains} trên cả hai môi trường; mọi số liệu dưới đây là số liệu sau khi sửa.
+
+\subsubsection{Set với các tỉ lệ đọc/ghi khác nhau}
+
+Hình~\ref{fig:set-linux} và Bảng~\ref{tab:set-perf} trình bày kết quả trên Linux khi các biến thể dùng cùng lock TTAS.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/exercise-2/set_linux_ttas.pdf}
+\caption[Thông lượng của kịch bản set trên Linux, lock TTAS.]{Thông lượng của kịch bản set trên Linux, lock TTAS (riêng Coarse RW dùng \texttt{std::shared\_mutex}). Mỗi điểm là trung vị của 3 lần đo, dải mờ là khoảng min--max. Các ô có thang trục tung khác nhau.}
+\label{fig:set-linux}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\renewcommand{\arraystretch}{1.1}
+\caption[Thông lượng ở 1 và 16 luồng trên Linux, lock TTAS.]{Thông lượng (Mops/s) ở 1 và 16 luồng trên Linux, lock TTAS. In đậm là biến thể nhanh nhất ở 16 luồng. Hai cột cuối là tỉ số thông lượng của Lazy ở 16 luồng so với chính nó ở 1 luồng và so với Coarse ở 16 luồng.}
+\label{tab:set-perf}
+\begin{tabular}{|c|c|cc|cc|cc|cc|cc|}
+\hline
+\multirow{2}{*}{\textbf{Cỡ}} & \multirow{2}{*}{\textbf{Kịch bản}} & \multicolumn{2}{c|}{\textbf{Coarse}} & \multicolumn{2}{c|}{\textbf{Fine}} & \multicolumn{2}{c|}{\textbf{Optimistic}} & \multicolumn{2}{c|}{\textbf{Lazy}} & \multicolumn{2}{c|}{\textbf{Lazy$_{16}$ so với}} \\
+\cline{3-12}
+ & & 1 & 16 & 1 & 16 & 1 & 16 & 1 & 16 & Lazy$_1$ & Coarse$_{16}$ \\
+\hline
+\multirow{4}{*}{$\approx 32$}
+ & 90/5/5 & 21.1 & 4.41 & 8.96 & 1.09 & 12.6 & 5.10 & 16.8 & \textbf{50.4} & 3.00 & 11.43 \\
+ & 50/25/25 & 16.8 & 4.41 & 8.53 & 1.50 & 10.3 & 3.57 & 13.4 & \textbf{10.0} & 0.75 & 2.27 \\
+ & 0/50/50 & 16.4 & 3.90 & 8.60 & 1.48 & 8.87 & 4.30 & 10.9 & \textbf{8.17} & 0.75 & 2.10 \\
+ & hold & 27.5 & \textbf{4.16} & 10.7 & 2.45 & 12.8 & 2.35 & 15.6 & 2.60 & 0.17 & 0.62 \\
+\hline
+\multirow{4}{*}{$\approx 512$}
+ & 90/5/5 & 2.18 & 0.83 & 0.64 & 0.41 & 1.08 & 3.34 & 2.19 & \textbf{11.1} & 5.08 & 13.42 \\
+ & 50/25/25 & 2.19 & 0.91 & 0.63 & 0.44 & 1.06 & 2.79 & 2.08 & \textbf{6.32} & 3.04 & 6.93 \\
+ & 0/50/50 & 2.15 & 0.80 & 0.65 & 0.50 & 1.08 & 2.58 & 2.02 & \textbf{6.47} & 3.19 & 8.09 \\
+ & hold & 2.70 & 1.59 & 0.77 & 0.51 & 1.29 & 2.57 & 2.53 & \textbf{5.79} & 2.29 & 3.65 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+    \item \textbf{Coarse} nhanh nhất hoặc ngang bằng ở 1 luồng, nhưng ở 16 luồng chỉ còn $21\%$--$42\%$ thông lượng ban đầu trong kịch bản set. Mọi thao tác xếp hàng ở một lock, và cache line của lock phải chuyển qua lại giữa các nhân.
+    \item \textbf{Coarse dùng \texttt{shared\_mutex}} không cải thiện so với \texttt{std::mutex}, kể cả khi $90\%$ thao tác là đọc: từ 2 luồng trở lên, thông lượng chỉ bằng $0.10$--$1.04$ lần. Một nguyên nhân là lấy lock ở chế độ chia sẻ vẫn phải ghi vào trạng thái dùng chung của lock, nên các luồng đọc vẫn tranh chấp cùng một cache line.
+    \item \textbf{Fine-grained} bảo đảm tính đúng đắn và không deadlock nhưng có thông lượng thấp. Với 512 phần tử, ngay ở 1 luồng nó đã chậm hơn Coarse khoảng $3.4$ lần, vì mỗi bước duyệt phải lấy một lock và nhả một lock. Khi có nhiều luồng, các luồng không thể vượt nhau khi duyệt, nên luồng chậm nhất giới hạn tốc độ của mọi luồng phía sau.
+    \item \textbf{Optimistic} với 512 phần tử tăng từ khoảng $1.1$ lên $2.6$--$3.3$ Mops/s ở 16 luồng nhờ duyệt không lock. Ở 1 luồng nó chỉ đạt khoảng một nửa Coarse vì phải duyệt hai lần.
+    \item \textbf{Lazy} với 512 phần tử nhanh hơn chính nó ở 1 luồng $3.0$--$5.1$ lần và nhanh hơn Coarse ở 16 luồng $6.9$--$13.4$ lần. Lợi thế lớn nhất ở kịch bản đọc nhiều, nơi \texttt{contains} không lấy lock.
+\end{itemize}
+
+Kết quả của Lazy phụ thuộc rõ vào độ dài danh sách. Với 32 phần tử và từ $50\%$ thao tác ghi trở lên, Lazy ở 16 luồng chỉ bằng $0.75$ lần chính nó ở 1 luồng, dù vẫn nhanh hơn Coarse ở 16 luồng khoảng 2 lần. Ở hai kịch bản này, không cấu hình đa luồng nào trong Hình~\ref{fig:set-linux} vượt được Coarse chạy một luồng. Khi danh sách ngắn, các luồng liên tục sửa cùng vài node, thể hiện qua số lần validate thất bại: ở 16 luồng, Lazy thất bại $64$--$194$ lần trên 1\,000 thao tác với 32 phần tử, so với $0.7$--$2.4$ lần với 512 phần tử.
+
+\subsubsection{Hold model: mô phỏng open set của A*}
+\label{subsubsec:hold}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/exercise-2/hold_linux_ttas.pdf}
+\caption{Thông lượng của hold model (\texttt{pop\_min} rồi \texttt{add}) trên Linux, lock TTAS.}
+\label{fig:set-hold}
+\end{figure}
+
+Với 512 phần tử, Lazy tăng từ $2.53$ Mops/s ở 1 luồng lên cao nhất $6.12$ Mops/s ở 12 luồng, tức $2.4$ lần. Các lời gọi \texttt{pop\_min} vẫn tuần tự hóa tại \texttt{head}, nhưng các phép \texttt{add} rải ra khắp danh sách nên phần lớn chạy song song được.
+
+Với 32 phần tử, \textbf{Coarse chạy một luồng ($27.5$ Mops/s) nhanh hơn mọi cấu hình đa luồng}. Ở 16 luồng, cả bốn biến thể chỉ còn $2.4$--$4.2$ Mops/s và Coarse lại nhanh nhất. Danh sách quá ngắn để các luồng thao tác trên những vùng khác nhau, nên \texttt{add} và \texttt{pop\_min} tranh chấp cùng vài node; việc dùng lock mịn hơn chỉ làm tăng chi phí mà không tăng mức độ song song.
+
+Kết quả này liên quan trực tiếp đến Bài tập 3: danh sách có thứ tự chỉ có lợi khi open set đủ lớn. Trên đồ thị 625 đỉnh của Bài tập 3, A* tuần tự chỉ chèn tổng cộng 66 phần tử, nên open set chỉ ở cỡ vài chục phần tử, gần với trường hợp song song hóa không mang lại lợi ích ở trên.
+
+\subsubsection{Ảnh hưởng của lock và hệ điều hành}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/exercise-2/locks_linux_windows.pdf}
+\caption[TTAS so với \texttt{std::mutex} trên Linux và Windows.]{TTAS so với \texttt{std::mutex} trên cùng một máy, kịch bản 90/5/5 với khoảng 512 phần tử. Trục tung theo thang logarit.}
+\label{fig:set-locks}
+\end{figure}
+
+Cùng một thuật toán cho kết quả rất khác khi đổi lock và hệ điều hành (Hình~\ref{fig:set-locks}). Trên Linux, TTAS nhanh hơn \texttt{std::mutex} ở 184 trong 192 cấu hình từ 2 luồng trở lên; vùng găng ở đây rất ngắn so với chi phí đưa một luồng vào trạng thái ngủ rồi đánh thức. Trên Windows, Fine-grained dùng TTAS sụt giảm từ 8 đến 42 lần khi tăng từ 4 lên 6 luồng, ở cả tám kịch bản đã đo (sáu kịch bản set ở Hình~\ref{fig:set-windows}), trong khi cùng thuật toán với \texttt{std::mutex} giảm không quá $1.7$ lần. Lazy dùng TTAS ở 16 luồng trên Windows cũng chỉ đạt $0.13$--$0.40$ lần bản dùng \texttt{std::mutex} ở sáu kịch bản, và gần bằng ở hai kịch bản còn lại.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\textwidth]{images/exercise-2/set_windows_ttas.pdf}
+\caption[Thông lượng của kịch bản set trên Windows, lock TTAS.]{Kịch bản set trên Windows, lock TTAS (riêng Coarse RW dùng \texttt{std::shared\_mutex}), cùng cách trình bày với Hình~\ref{fig:set-linux}. Số đo trên Windows dao động nhiều nên chỉ nên đọc theo xu hướng: thông lượng của hầu hết biến thể dùng TTAS giảm từ 6 luồng trở lên, rõ nhất là Fine-grained.}
+\label{fig:set-windows}
+\end{figure}
+
+Nguyên nhân khả dĩ là luồng đang giữ lock bị hệ điều hành tạm dừng: các luồng khác tiếp tục quay vòng chờ cho tới khi luồng đó được lập lịch trở lại. Với hand-over-hand, hầu hết các luồng luôn giữ ít nhất một lock, nên một luồng bị tạm dừng có thể chặn toàn bộ các luồng phía sau. Lock dạng blocking nhường CPU khi chờ nên hạn chế được tình huống này. Giả thuyết này phù hợp với số liệu nhưng nhóm chưa kiểm chứng riêng bằng công cụ theo dõi bộ lập lịch.
+
+\subsubsection{Tác dụng của exponential backoff}
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.1}
+\caption[Tác dụng của exponential backoff trên Linux.]{Thay đổi thông lượng khi bật backoff, so với TTAS thường, trên Linux với 16 luồng và khoảng 32 phần tử. ``Trong lock'': TTAS có backoff. ``Cả hai'': thêm backoff sau khi validate thất bại, chỉ áp dụng cho Optimistic và Lazy.}
+\label{tab:set-backoff}
+\begin{tabular}{|l|c|c|c|c|c|c|}
+\hline
+\multirow{2}{*}{\textbf{Biến thể}} & \multicolumn{3}{c|}{\textbf{Chỉ ghi 0/50/50}} & \multicolumn{3}{c|}{\textbf{Hold model}} \\
+\cline{2-7}
+ & TTAS (Mops/s) & Trong lock & Cả hai & TTAS (Mops/s) & Trong lock & Cả hai \\
+\hline
+Coarse & 3.90 & $+9\%$ & --- & 4.16 & $-16\%$ & --- \\
+Fine-grained & 1.48 & $+30\%$ & --- & 2.45 & $+6\%$ & --- \\
+Optimistic & 4.30 & $-10\%$ & $-12\%$ & 2.35 & $+15\%$ & $-15\%$ \\
+Lazy & 8.17 & $-3\%$ & $+8\%$ & 2.60 & $+26\%$ & $-23\%$ \\
+\hline
+\end{tabular}
+\end{table}
+
+Bảng~\ref{tab:set-backoff} trình bày thay đổi thông lượng khi bật backoff trong hai kịch bản tranh chấp cao trên Linux. Để xác định ngưỡng nhiễu, các cấu hình trong bảng được so sánh thêm ở 1 luồng, nơi không có tranh chấp nên backoff không thể có tác dụng. Trên Linux, chênh lệch ở 1 luồng nằm trong khoảng $-7\%$ đến $+12\%$, nên chỉ các thay đổi vượt khoảng này mới có ý nghĩa. Trên Windows, khoảng này lên tới $-13\%$ đến $+96\%$, nên nhóm không rút ra kết luận nào về backoff từ số liệu Windows.
+
+Theo ngưỡng này, backoff trong lock cải thiện Fine-grained khi chỉ ghi ($+30\%$) và Lazy trong hold model ($+26\%$), nhưng làm chậm Coarse trong hold model ($-16\%$), có thể vì luồng đang chờ bỏ lỡ lúc lock đã rảnh. Backoff sau khi validate thất bại không có lợi trong hold model: so với chỉ dùng backoff trong lock, Lazy giảm từ $3.28$ xuống $2.01$ Mops/s, còn số lần validate thất bại tăng từ $90$ lên $451$ trên 1\,000 thao tác. Một cách giải thích là vùng quanh \texttt{head} thay đổi liên tục, nên chờ lâu hơn không làm cho lần thử sau dễ thành công hơn. Do đó, cấu hình backoff cần được lựa chọn bằng thực nghiệm cho từng kịch bản.
+
+% -----------------------------------------------------------------------------
+\subsection{Nhận xét}
+\label{subsec:set-discussion}
+
+\begin{itemize}
+    \item \textbf{So sánh hai biến thể chính:} Lazy nhanh hơn Fine-grained ở mọi kịch bản trong Bảng~\ref{tab:set-perf}, cả ở 1 lẫn 16 luồng, dù ở hold model với 32 phần tử và 16 luồng thì chênh lệch chỉ $6\%$. Đổi lại, Fine-grained đơn giản hơn: không cần biến atomic, không cần validate và giải phóng được node ngay.
+    \item \textbf{Ảnh hưởng của độ mịn lock:} dùng lock mịn hơn chỉ có lợi khi các luồng thao tác trên những phần khác nhau của danh sách. Với danh sách ngắn mà chủ yếu là ghi hoặc \texttt{pop\_min}, Coarse một luồng nhanh hơn mọi cấu hình đa luồng đã đo trên Linux.
+    \item \textbf{Khuyến nghị cho Parallel A*:} khi dùng danh sách có thứ tự làm open set có kích thước lớn, nên chọn Lazy, với TTAS trên Linux và \texttt{std::mutex} trên Windows khi có nhiều luồng, và không bật backoff sau khi validate thất bại. Muốn tăng tốc hơn nữa cần nới lỏng yêu cầu luôn lấy đúng phần tử nhỏ nhất, vì \texttt{pop\_min} là điểm tuần tự hóa của mọi biến thể.
+    \item \textbf{Giới hạn của kết quả:} số liệu đến từ một máy laptop với CPU lai P-core/E-core, không gắn luồng vào nhân cố định, và phần Linux chạy trong máy ảo WSL2. Thứ hạng giữa các biến thể có thể khác trên phần cứng khác.
+\end{itemize}
